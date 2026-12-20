@@ -2,13 +2,12 @@
 // SERVICE WORKER — Manga Reader
 // Tugasnya HANYA menyimpan "app shell" (HTML, CSS, JS, manifest, ikon)
 // supaya aplikasi bisa dibuka saat offline.
-// Respons API MangaDex dan gambar manga TIDAK pernah di-cache di sini,
-// karena URL gambar MangaDex bisa kedaluwarsa dan tidak boleh disimpan.
+// Respons API BacaKomik dan gambar manga TIDAK pernah di-cache di sini.
 // =====================================================================
 
 // Naikkan angka versi ini setiap kali file app shell diubah,
 // supaya cache lama dihapus dan file baru diambil.
-const CACHE_NAME = 'manga-reader-shell-v3';
+const CACHE_NAME = 'manga-reader-shell-v4';
 
 // Daftar file app shell (semua path relatif terhadap lokasi sw.js).
 const APP_SHELL = [
@@ -54,7 +53,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Request ke domain lain (API MangaDex, cover, server gambar @Home)
+  // Request ke domain lain (API BacaKomik, cover, server gambar)
   // dibiarkan lewat apa adanya — TIDAK disentuh service worker.
   if (url.origin !== self.location.origin) return;
 

@@ -1,7 +1,7 @@
 {
   "name": "Manga Reader",
   "short_name": "Manga Reader",
-  "description": "Pembaca manga mobile-first dengan data dari MangaDex API.",
+  "description": "Pembaca manga mobile-first dengan data bahasa Indonesia dari BacaKomik.",
   "lang": "id",
   "start_url": "./",
   "scope": "./",
