@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Ikon Manga Reader">
+  <!-- Latar gelap dan panel oranye -->
+  <rect width="512" height="512" fill="#12151f"/>
+  <rect x="96" y="100" width="320" height="312" rx="36" fill="#f59e0b"/>
+  <!-- Buku terbuka: halaman kiri dan kanan -->
+  <polygon points="252,168 128,148 128,364 252,388" fill="#f8fafc"/>
+  <polygon points="260,168 384,148 384,364 260,388" fill="#e2e8f0"/>
+  <!-- Garis teks di halaman -->
+  <g stroke="#64748b" stroke-width="10" stroke-linecap="round">
+    <line x1="152" y1="206" x2="224" y2="214"/>
+    <line x1="152" y1="252" x2="224" y2="260"/>
+    <line x1="152" y1="298" x2="224" y2="306"/>
+    <line x1="360" y1="206" x2="288" y2="214"/>
+    <line x1="360" y1="252" x2="288" y2="260"/>
+    <line x1="360" y1="298" x2="288" y2="306"/>
+  </g>
+</svg>
