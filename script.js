@@ -20,6 +20,27 @@ const COVER_BASE = 'https://manga-proxy.anandasunilanandasunil.workers.dev/cover
 const REPORT_URL = 'https://api.mangadex.network/report';
 const REPORT_ENABLED = true;
 
+// Fitur terjemahan halaman (khusus chapter English):
+// Worker proxy untuk terjemahan EN -> ID dan proxy gambar untuk OCR.
+const TRANSLATE_URL = 'https://manga-proxy.anandasunilanandasunil.workers.dev/translate';
+const IMAGE_PROXY_URL = 'https://manga-proxy.anandasunilanandasunil.workers.dev/img';
+
+// Tesseract.js dimuat saat dibutuhkan saja (tidak otomatis saat halaman dibuka).
+// Semua versi dikunci agar perilaku stabil.
+const TESSERACT_VERSION = '7.0.0';
+const TESSERACT_CORE_VERSION = '7.0.0';
+const TESSERACT_LANG_VERSION = '1.0.0';
+const TESSERACT_SCRIPT_URL = `https://cdn.jsdelivr.net/npm/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.min.js`;
+const TESSERACT_WORKER_URL = `https://cdn.jsdelivr.net/npm/tesseract.js@${TESSERACT_VERSION}/dist/worker.min.js`;
+const TESSERACT_CORE_PATH = `https://cdn.jsdelivr.net/npm/tesseract.js-core@${TESSERACT_CORE_VERSION}`;
+const TESSERACT_LANG_PATH = `https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@${TESSERACT_LANG_VERSION}/4.0.0_best_int`;
+
+// Batas OCR & terjemahan
+const OCR_MAX_WIDTH = 1600;
+const OCR_MIN_CONFIDENCE = 60;
+const TRANSLATE_MAX_CHARS = 500;
+const TRANSLATE_MAX_TEXTS = 40;
+
 // Pengaturan pencarian & daftar chapter
 const SEARCH_DEFAULT = 'Crows';
 const SEARCH_LIMIT = 20;
@@ -30,7 +51,8 @@ const STORAGE_KEYS = {
   favorites: 'mangareader:favorites',
   history: 'mangareader:history',
   positions: 'mangareader:positions',
-  quality: 'mangareader:quality'
+  quality: 'mangareader:quality',
+  translations: 'mangareader:translations'
 };
 
 // Label status manga dalam bahasa Indonesia
@@ -292,6 +314,386 @@ function getQuality() {
 
 function setQuality(quality) {
   writeStore(STORAGE_KEYS.quality, quality);
+}
+
+// =====================================================================
+// TERJEMAHAN HALAMAN (OCR Tesseract.js + Worker terjemahan)
+// =====================================================================
+
+// Cache hasil terjemahan per chapterId + indeks halaman.
+// Hanya menyimpan teks dan koordinat (persen), TIDAK pernah menyimpan gambar.
+function getTranslationCache(chapterId, pageIndex) {
+  const store = readStore(STORAGE_KEYS.translations, {});
+  if (!store || typeof store !== 'object' || Array.isArray(store)) return null;
+  const entry = store[`${chapterId}:${pageIndex}`];
+  if (!entry || entry.v !== 1 || !Array.isArray(entry.blocks)) return null;
+  const blocks = [];
+  for (const block of entry.blocks) {
+    if (!block || typeof block !== 'object') return null;
+    const coordsOk = [block.x, block.y, block.w, block.h].every((n) => typeof n === 'number' && Number.isFinite(n));
+    if (!coordsOk || typeof block.source !== 'string' || typeof block.translated !== 'string') return null;
+    blocks.push({
+      x: block.x,
+      y: block.y,
+      w: block.w,
+      h: block.h,
+      source: block.source,
+      translated: block.translated
+    });
+  }
+  return { blocks };
+}
+
+function saveTranslationCache(chapterId, pageIndex, blocks) {
+  const raw = readStore(STORAGE_KEYS.translations, {});
+  const store = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const cleanBlocks = blocks.map((block) => ({
+    x: block.x,
+    y: block.y,
+    w: block.w,
+    h: block.h,
+    source: String(block.source || ''),
+    translated: String(block.translated || '')
+  }));
+  store[`${chapterId}:${pageIndex}`] = {
+    v: 1,
+    blocks: cleanBlocks,
+    updatedAt: Date.now()
+  };
+  // Batasi jumlah halaman tersimpan supaya localStorage tidak penuh
+  const keys = Object.keys(store).sort((a, b) => {
+    const timeA = store[a] && typeof store[a] === 'object' ? (store[a].updatedAt || 0) : 0;
+    const timeB = store[b] && typeof store[b] === 'object' ? (store[b].updatedAt || 0) : 0;
+    return timeB - timeA;
+  });
+  keys.slice(200).forEach((key) => delete store[key]);
+  writeStore(STORAGE_KEYS.translations, store);
+}
+
+// Muat script Tesseract.js dari jsDelivr hanya saat tombol terjemahan diklik
+let tesseractScriptPromise = null;
+function loadTesseractScript() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (tesseractScriptPromise) return tesseractScriptPromise;
+
+  tesseractScriptPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = TESSERACT_SCRIPT_URL;
+    script.async = true;
+    script.onload = () => {
+      if (window.Tesseract) {
+        resolve(window.Tesseract);
+      } else {
+        tesseractScriptPromise = null;
+        script.remove();
+        reject(new Error('Tesseract.js gagal dimuat.'));
+      }
+    };
+    script.onerror = () => {
+      tesseractScriptPromise = null;
+      script.remove();
+      reject(new Error('Gagal memuat Tesseract.js dari jsDelivr.'));
+    };
+    document.head.appendChild(script);
+  });
+
+  return tesseractScriptPromise;
+}
+
+// Ambil gambar halaman untuk OCR dengan crossOrigin="anonymous" (CORS didukung
+// server @Home). Jika gagal, coba lewat proxy /img?u= milik Worker.
+function loadImageForOcr(url) {
+  const load = (src) => new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onload = () => {
+      if (!img.naturalWidth || !img.naturalHeight) {
+        reject(new Error('Ukuran gambar tidak valid.'));
+        return;
+      }
+      resolve(img);
+    };
+    img.onerror = () => reject(new Error('Gambar gagal dimuat.'));
+    img.src = src;
+  });
+
+  return load(url).catch(() => {
+    const proxyUrl = `${IMAGE_PROXY_URL}?u=${encodeURIComponent(url)}`;
+    return load(proxyUrl).catch(() => {
+      throw new Error('Gambar halaman gagal dimuat untuk OCR.');
+    });
+  });
+}
+
+// Kirim semua teks satu halaman dalam SATU request POST /translate
+async function translateTexts(texts) {
+  const limited = texts.map((text) => String(text).slice(0, TRANSLATE_MAX_CHARS));
+  const res = await fetch(TRANSLATE_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ texts: limited })
+  });
+
+  const raw = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {
+    data = null;
+  }
+
+  if (!res.ok) {
+    throw new Error(`Server terjemahan menolak permintaan (HTTP ${res.status}).`);
+  }
+  if (!data || !Array.isArray(data.translations)) {
+    throw new Error('Respons terjemahan tidak valid.');
+  }
+  if (data.translations.length !== limited.length) {
+    throw new Error('Jumlah terjemahan tidak sesuai dengan jumlah teks.');
+  }
+
+  const translations = data.translations.map((item) => (typeof item === 'string' ? item.trim() : ''));
+  if (translations.some((item) => !item)) {
+    throw new Error('Terjemahan kosong dari server.');
+  }
+  return translations;
+}
+
+// Ubah teks ALL-CAPS menjadi sentence case, rapikan spasi & tanda baca
+function normalizeOcrText(text) {
+  let result = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!result) return '';
+
+  const hasUpper = /\p{Lu}/u.test(result);
+  const hasLower = /\p{Ll}/u.test(result);
+  if (hasUpper && !hasLower) {
+    result = result.toLowerCase();
+    result = result.replace(/(^|[.!?]\s+)(\p{L})/gu, (match, prefix, letter) => prefix + letter.toUpperCase());
+  }
+
+  result = result.replace(/\s+([,.!?;:])/g, '$1');
+  return result.trim();
+}
+
+// Deteksi blok yang isinya kebanyakan simbol / bukan huruf
+function isMostlySymbols(text) {
+  const compact = String(text || '').replace(/\s+/g, '');
+  if (!compact) return true;
+  const letters = (compact.match(/\p{L}/gu) || []).length;
+  if (letters === 0) return true;
+  const meaningful = (compact.match(/[\p{L}\p{N}]/gu) || []).length;
+  return meaningful / compact.length < 0.5;
+}
+
+function clampNumber(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function roundCoord(value) {
+  return Math.round(value * 100) / 100;
+}
+
+// Ambil baris-baris OCR, gabungkan baris yang berdekatan menjadi satu bubble,
+// saring blok dengan confidence < 60 atau yang kebanyakan simbol.
+// Hasil koordinat dalam persen terhadap ukuran gambar/canvas.
+function extractOcrBlocks(data, canvasWidth, canvasHeight) {
+  if (!data || !canvasWidth || !canvasHeight) return [];
+
+  const lines = [];
+  const rawBlocks = Array.isArray(data.blocks) ? data.blocks : [];
+  rawBlocks.forEach((block) => {
+    if (!block) return;
+    const blockConfidence = typeof block.confidence === 'number' && Number.isFinite(block.confidence)
+      ? block.confidence
+      : null;
+    if (blockConfidence !== null && blockConfidence < OCR_MIN_CONFIDENCE) return;
+
+    const paragraphs = Array.isArray(block.paragraphs) && block.paragraphs.length
+      ? block.paragraphs
+      : [{ lines: block.lines || [], confidence: blockConfidence }];
+
+    paragraphs.forEach((paragraph) => {
+      const paraConfidence = paragraph && typeof paragraph.confidence === 'number' && Number.isFinite(paragraph.confidence)
+        ? paragraph.confidence
+        : blockConfidence;
+      if (paraConfidence !== null && paraConfidence < OCR_MIN_CONFIDENCE) return;
+
+      const paraLines = Array.isArray(paragraph && paragraph.lines) ? paragraph.lines : [];
+      paraLines.forEach((line) => {
+        const text = String((line && line.text) || '').replace(/\s+/g, ' ').trim();
+        const bbox = line && line.bbox;
+        if (!text || !bbox) return;
+        if (![bbox.x0, bbox.y0, bbox.x1, bbox.y1].every((n) => typeof n === 'number' && Number.isFinite(n))) return;
+        if (bbox.x1 <= bbox.x0 || bbox.y1 <= bbox.y0) return;
+        const lineConfidence = typeof line.confidence === 'number' && Number.isFinite(line.confidence)
+          ? line.confidence
+          : (paraConfidence !== null ? paraConfidence : 0);
+        if (lineConfidence < OCR_MIN_CONFIDENCE) return;
+        lines.push({
+          text,
+          confidence: lineConfidence,
+          bbox: { x0: bbox.x0, y0: bbox.y0, x1: bbox.x1, y1: bbox.y1 }
+        });
+      });
+    });
+  });
+
+  if (!lines.length) return [];
+
+  // Urutkan dari atas ke bawah, lalu kiri ke kanan
+  const sorted = lines.slice().sort((a, b) => a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0);
+  const groups = [];
+
+  for (const line of sorted) {
+    const lb = line.bbox;
+    const lh = Math.max(1, lb.y1 - lb.y0);
+    let bestGroup = null;
+    let bestGap = Infinity;
+
+    for (const group of groups) {
+      const gb = group.bbox;
+      const gh = Math.max(1, gb.y1 - gb.y0);
+      const avgLineHeight = group.heightSum / group.lines.length;
+      const vGap = lb.y0 - gb.y1;
+      const maxVGap = Math.max(lh, avgLineHeight) * 0.9;
+      if (vGap < -Math.min(lh, gh) * 0.5 || vGap > maxVGap) continue;
+
+      const overlap = Math.min(gb.x1, lb.x1) - Math.max(gb.x0, lb.x0);
+      const minWidth = Math.max(1, Math.min(gb.x1 - gb.x0, lb.x1 - lb.x0));
+      const hGap = Math.max(gb.x0, lb.x0) - Math.min(gb.x1, lb.x1);
+      const sameColumn = overlap > minWidth * 0.2 || hGap <= Math.max(lh, avgLineHeight) * 0.7;
+      if (!sameColumn) continue;
+
+      if (vGap < bestGap) {
+        bestGroup = group;
+        bestGap = vGap;
+      }
+    }
+
+    if (bestGroup) {
+      bestGroup.lines.push(line);
+      bestGroup.bbox = {
+        x0: Math.min(bestGroup.bbox.x0, lb.x0),
+        y0: Math.min(bestGroup.bbox.y0, lb.y0),
+        x1: Math.max(bestGroup.bbox.x1, lb.x1),
+        y1: Math.max(bestGroup.bbox.y1, lb.y1)
+      };
+      bestGroup.heightSum += lh;
+    } else {
+      groups.push({
+        lines: [line],
+        bbox: { x0: lb.x0, y0: lb.y0, x1: lb.x1, y1: lb.y1 },
+        heightSum: lh
+      });
+    }
+  }
+
+  const blocks = [];
+  for (const group of groups) {
+    group.lines.sort((a, b) => a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0);
+    const text = group.lines.map((line) => line.text).join(' ').replace(/\s+/g, ' ').trim();
+    if (!text || isMostlySymbols(text)) continue;
+
+    let weightSum = 0;
+    let confidenceSum = 0;
+    for (const line of group.lines) {
+      const weight = Math.max(1, line.text.length);
+      confidenceSum += line.confidence * weight;
+      weightSum += weight;
+    }
+    const confidence = weightSum ? confidenceSum / weightSum : 0;
+    if (confidence < OCR_MIN_CONFIDENCE) continue;
+
+    const b = group.bbox;
+    const x = clampNumber((b.x0 / canvasWidth) * 100, 0, 100);
+    const y = clampNumber((b.y0 / canvasHeight) * 100, 0, 100);
+    const x2 = clampNumber((b.x1 / canvasWidth) * 100, 0, 100);
+    const y2 = clampNumber((b.y1 / canvasHeight) * 100, 0, 100);
+    const w = Math.min(100 - x, x2 - x);
+    const h = Math.min(100 - y, y2 - y);
+    if (w < 0.8 || h < 0.5) continue;
+
+    blocks.push({
+      x: roundCoord(x),
+      y: roundCoord(y),
+      w: roundCoord(w),
+      h: roundCoord(h),
+      text
+    });
+  }
+
+  // Urutan baca: atas ke bawah, lalu kiri ke kanan
+  blocks.sort((a, b) => a.y - b.y || a.x - b.x);
+  return blocks;
+}
+
+// Worker /translate membatasi maksimal 40 teks per request. Jika blok satu
+// halaman lebih dari itu, gabungkan pasangan blok terdekat supaya semua teks
+// tetap dikirim dalam SATU request.
+function mergeBlocksToLimit(blocks, limit) {
+  const list = blocks.map((block) => ({ ...block }));
+  while (list.length > limit) {
+    let bestI = 0;
+    let bestJ = 1;
+    let bestGap = Infinity;
+
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i];
+        const b = list[j];
+        const dx = Math.max(0, Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w)));
+        const dy = Math.max(0, Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h)));
+        const gap = Math.hypot(dx, dy);
+        if (gap < bestGap) {
+          bestGap = gap;
+          bestI = i;
+          bestJ = j;
+        }
+      }
+    }
+
+    const a = list[bestI];
+    const b = list[bestJ];
+    const x = Math.min(a.x, b.x);
+    const y = Math.min(a.y, b.y);
+    const x2 = Math.max(a.x + a.w, b.x + b.w);
+    const y2 = Math.max(a.y + a.h, b.y + b.h);
+    const first = (a.y < b.y || (a.y === b.y && a.x <= b.x)) ? a : b;
+    const second = first === a ? b : a;
+
+    list[bestI] = {
+      x: roundCoord(x),
+      y: roundCoord(y),
+      w: roundCoord(Math.min(100 - x, x2 - x)),
+      h: roundCoord(Math.min(100 - y, y2 - y)),
+      text: `${first.text} ${second.text}`.replace(/\s+/g, ' ').trim()
+    };
+    list.splice(bestJ, 1);
+  }
+  list.sort((a, b) => a.y - b.y || a.x - b.x);
+  return list;
+}
+
+// Sesuaikan ukuran font teks terjemahan agar muat di dalam kotak overlay
+function fitOverlayText(el) {
+  if (!el || !el.clientWidth || !el.clientHeight) return;
+  const maxFont = Math.max(8, Math.min(48, Math.round(el.clientHeight * 0.75)));
+  let low = 4;
+  let high = maxFont;
+  let best = low;
+
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    el.style.fontSize = `${mid}px`;
+    if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) {
+      best = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  el.style.fontSize = `${best}px`;
 }
 
 // =====================================================================
@@ -912,6 +1314,8 @@ async function renderReader(chapterId, token) {
   const pageCount = typeof attrs.pages === 'number' ? attrs.pages : 0;
   const isExternalOnly = !!externalUrl && pageCount === 0;
   const currentChapterId = chapter.id || chapterId;
+  // Tombol terjemahan hanya untuk chapter berbahasa English yang punya gambar
+  const canTranslate = language === 'en' && !isExternalOnly;
 
   // Simpan ke riwayat baca
   saveHistoryEntry({
@@ -1127,6 +1531,13 @@ async function renderReader(chapterId, token) {
     const url = img.dataset.url || '';
     clearPageError(img);
     reportImage(url, true, Number(img.dataset.startedAt) || undefined);
+    if (canTranslate) {
+      const figure = img.closest('.page-figure');
+      if (figure) {
+        const index = Number(figure.dataset.index);
+        requestAnimationFrame(() => fitPageOverlay(index));
+      }
+    }
   }
 
   function onPageError(img, index) {
@@ -1164,9 +1575,354 @@ async function renderReader(chapterId, token) {
     img.addEventListener('error', () => onPageError(img, index));
 
     figure.appendChild(img);
+    if (canTranslate) figure.appendChild(createTranslateToolsEl());
     pagesEl.appendChild(figure);
     imgEls.push(img);
   }
+
+  // --- Terjemahan halaman (hanya chapter English) ---
+  let translationDisposed = false;
+  let translationBusy = false;
+  let ocrWorker = null;
+  let ocrWorkerPromise = null;
+  let ocrProgressSink = null;
+
+  function createTranslateToolsEl() {
+    const tools = document.createElement('div');
+    tools.className = 'page-tools';
+    tools.innerHTML = `
+      <button type="button" class="btn btn-small translate-page-btn">Terjemahkan halaman ini</button>
+      <div class="page-view-toggle" role="group" aria-label="Pilih tampilan halaman" hidden>
+        <button type="button" class="view-btn" data-view="original" aria-pressed="false">Asli</button>
+        <button type="button" class="view-btn" data-view="translated" aria-pressed="false">Terjemahan</button>
+      </div>
+      <div class="page-translate-status" role="status" hidden></div>
+      <div class="page-translate-error" role="alert" hidden>
+        <span class="page-translate-error-text"></span>
+        <button type="button" class="btn btn-small retry-translate-btn">Coba lagi</button>
+      </div>`;
+    return tools;
+  }
+
+  function getPageFigure(index) {
+    return pagesEl.querySelector(`.page-figure[data-index="${index}"]`);
+  }
+
+  function getPagePart(index, selector) {
+    const figure = getPageFigure(index);
+    return figure ? figure.querySelector(selector) : null;
+  }
+
+  function setTranslateStatus(index, message) {
+    const statusEl = getPagePart(index, '.page-translate-status');
+    if (!statusEl) return;
+    if (!message) {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+      return;
+    }
+    statusEl.hidden = false;
+    statusEl.textContent = message;
+  }
+
+  function clearTranslateError(index) {
+    const errorEl = getPagePart(index, '.page-translate-error');
+    if (!errorEl) return;
+    errorEl.hidden = true;
+    const textEl = errorEl.querySelector('.page-translate-error-text');
+    if (textEl) textEl.textContent = '';
+  }
+
+  function showTranslateError(index, message) {
+    setTranslateStatus(index, '');
+    const errorEl = getPagePart(index, '.page-translate-error');
+    if (!errorEl) return;
+    errorEl.hidden = false;
+    const textEl = errorEl.querySelector('.page-translate-error-text');
+    if (textEl) textEl.textContent = message;
+  }
+
+  function setAllTranslateBusy(busy, activeIndex) {
+    pagesEl.querySelectorAll('.translate-page-btn').forEach((btn) => {
+      const figure = btn.closest('.page-figure');
+      const index = figure ? Number(figure.dataset.index) : -1;
+      btn.disabled = busy;
+      btn.textContent = busy && index === activeIndex ? 'Memproses...' : 'Terjemahkan halaman ini';
+    });
+  }
+
+  function fitPageOverlay(index) {
+    const figure = getPageFigure(index);
+    if (!figure) return;
+    figure.querySelectorAll('.translation-block').forEach(fitOverlayText);
+  }
+
+  function fitAllOverlays() {
+    pagesEl.querySelectorAll('.translation-block').forEach(fitOverlayText);
+  }
+
+  function setPageView(index, view) {
+    const figure = getPageFigure(index);
+    if (!figure) return;
+    const overlay = figure.querySelector('.page-overlay');
+    if (!overlay) return;
+
+    const showTranslated = view !== 'original';
+    figure.dataset.translationView = showTranslated ? 'translated' : 'original';
+    overlay.hidden = !showTranslated;
+
+    figure.querySelectorAll('.page-view-toggle .view-btn').forEach((btn) => {
+      const active = btn.dataset.view === (showTranslated ? 'translated' : 'original');
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
+    if (showTranslated) requestAnimationFrame(() => fitPageOverlay(index));
+  }
+
+  // Tampilkan overlay terjemahan untuk satu halaman
+  function showPageTranslation(index, blocks) {
+    const figure = getPageFigure(index);
+    if (!figure) return;
+    const tools = figure.querySelector('.page-tools');
+    const toggle = figure.querySelector('.page-view-toggle');
+
+    figure.querySelectorAll('.page-overlay').forEach((el) => el.remove());
+    clearTranslateError(index);
+
+    if (!blocks || !blocks.length) {
+      if (toggle) toggle.hidden = true;
+      setTranslateStatus(index, 'Tidak ada teks yang bisa diterjemahkan di halaman ini.');
+      return;
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'page-overlay';
+    overlay.setAttribute('lang', 'id');
+    blocks.forEach((block) => {
+      const item = document.createElement('div');
+      item.className = 'translation-block';
+      item.style.left = `${block.x}%`;
+      item.style.top = `${block.y}%`;
+      item.style.width = `${block.w}%`;
+      item.style.height = `${block.h}%`;
+      item.textContent = block.translated;
+      overlay.appendChild(item);
+    });
+
+    if (tools) figure.insertBefore(overlay, tools);
+    else figure.appendChild(overlay);
+
+    if (toggle) toggle.hidden = false;
+    setTranslateStatus(index, '');
+    setPageView(index, 'translated');
+  }
+
+  // Satu worker Tesseract per tampilan pembaca; dibuat saat pertama kali dibutuhkan
+  function getOcrWorker() {
+    if (ocrWorker) return Promise.resolve(ocrWorker);
+    if (!ocrWorkerPromise) {
+      ocrWorkerPromise = (async () => {
+        const Tesseract = await loadTesseractScript();
+        const worker = await Tesseract.createWorker('eng', 1, {
+          workerPath: TESSERACT_WORKER_URL,
+          corePath: TESSERACT_CORE_PATH,
+          langPath: TESSERACT_LANG_PATH,
+          logger: (message) => {
+            if (!ocrProgressSink || !message) return;
+            const status = String(message.status || '');
+            const percent = typeof message.progress === 'number' ? Math.round(message.progress * 100) : 0;
+            if (status.includes('recognizing text')) {
+              ocrProgressSink(`Membaca teks... ${percent}%`);
+            } else if (status.includes('loading language')) {
+              ocrProgressSink('Memuat data bahasa Inggris...');
+            } else if (status.includes('loading tesseract core')) {
+              ocrProgressSink('Memuat mesin OCR...');
+            } else if (status.includes('initializing')) {
+              ocrProgressSink('Menyiapkan OCR...');
+            }
+          }
+        });
+
+        if (translationDisposed) {
+          await worker.terminate().catch(() => {});
+          throw new Error('Dibatalkan');
+        }
+
+        try {
+          await worker.setParameters({
+            tessedit_pageseg_mode: Tesseract.PSM.AUTO,
+            preserve_interword_spaces: '1'
+          });
+        } catch (_) {
+          // Parameter tambahan bersifat opsional
+        }
+
+        ocrWorker = worker;
+        return worker;
+      })();
+
+      ocrWorkerPromise.catch(() => {
+        ocrWorkerPromise = null;
+      });
+    }
+    return ocrWorkerPromise;
+  }
+
+  // Proses satu halaman: OCR -> normalisasi teks -> satu POST terjemahan -> overlay
+  async function translatePage(index) {
+    if (translationDisposed || !canTranslate) return;
+    if (translationBusy) {
+      showToast('Halaman lain sedang diterjemahkan. Tunggu sebentar.');
+      return;
+    }
+
+    const figure = getPageFigure(index);
+    if (!figure) return;
+
+    // Pakai cache jika halaman ini sudah pernah diterjemahkan
+    const cached = getTranslationCache(currentChapterId, index);
+    if (cached) {
+      showPageTranslation(index, cached.blocks);
+      return;
+    }
+
+    const imgUrl = imgEls[index] && imgEls[index].dataset.url;
+    if (!imgUrl) {
+      showTranslateError(index, 'Gambar halaman belum tersedia. Coba lagi setelah gambar selesai dimuat.');
+      return;
+    }
+
+    translationBusy = true;
+    setAllTranslateBusy(true, index);
+    clearTranslateError(index);
+    setTranslateStatus(index, 'Menyiapkan gambar...');
+    ocrProgressSink = null;
+
+    try {
+      // 1) Muat gambar untuk OCR dengan crossOrigin="anonymous" (CORS didukung)
+      const ocrImage = await loadImageForOcr(imgUrl);
+      if (translationDisposed) throw new Error('Dibatalkan');
+
+      // 2) Gambar ke canvas, perkecil sampai lebar maksimal ~1600px
+      const canvas = document.createElement('canvas');
+      const scale = Math.min(1, OCR_MAX_WIDTH / Math.max(1, ocrImage.naturalWidth));
+      canvas.width = Math.max(1, Math.round(ocrImage.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(ocrImage.naturalHeight * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas tidak didukung browser ini.');
+      ctx.drawImage(ocrImage, 0, 0, canvas.width, canvas.height);
+      if (translationDisposed) throw new Error('Dibatalkan');
+
+      // 3) OCR dengan Tesseract.js (berjalan di web worker, bahasa "eng")
+      ocrProgressSink = (message) => {
+        if (!translationDisposed) setTranslateStatus(index, message);
+      };
+      setTranslateStatus(index, 'Menyiapkan mesin OCR...');
+      const worker = await getOcrWorker();
+      if (translationDisposed) throw new Error('Dibatalkan');
+      setTranslateStatus(index, 'Membaca teks pada halaman...');
+      const result = await worker.recognize(canvas, {}, { blocks: true, text: true });
+      ocrProgressSink = null;
+      if (translationDisposed) throw new Error('Dibatalkan');
+
+      // 4) Ambil blok teks + koordinat, saring & gabungkan baris berdekatan
+      const rawBlocks = extractOcrBlocks(result && result.data, canvas.width, canvas.height);
+      let usable = [];
+      for (const block of rawBlocks) {
+        const normalized = normalizeOcrText(block.text);
+        if (normalized) usable.push({ ...block, text: normalized });
+      }
+
+      if (!usable.length) {
+        saveTranslationCache(currentChapterId, index, []);
+        setTranslateStatus(index, 'Tidak ada teks yang bisa diterjemahkan di halaman ini.');
+        return;
+      }
+
+      // Pastikan jumlah teks tidak melebihi batas Worker (tetap satu request)
+      if (usable.length > TRANSLATE_MAX_TEXTS) {
+        usable = mergeBlocksToLimit(usable, TRANSLATE_MAX_TEXTS);
+      }
+
+      // 5) Kirim semua blok halaman dalam SATU POST /translate
+      setTranslateStatus(index, 'Menerjemahkan teks...');
+      const translations = await translateTexts(usable.map((block) => block.text));
+      if (translationDisposed) throw new Error('Dibatalkan');
+
+      const blocks = usable.map((block, i) => ({
+        x: block.x,
+        y: block.y,
+        w: block.w,
+        h: block.h,
+        source: block.text,
+        translated: translations[i]
+      }));
+
+      // 6) Simpan cache (teks + koordinat saja) lalu tampilkan overlay
+      saveTranslationCache(currentChapterId, index, blocks);
+      showPageTranslation(index, blocks);
+    } catch (err) {
+      if (translationDisposed) return;
+      ocrProgressSink = null;
+      showTranslateError(index, (err && err.message) ? err.message : 'Terjemahan gagal.');
+    } finally {
+      if (!translationDisposed) {
+        ocrProgressSink = null;
+        translationBusy = false;
+        setAllTranslateBusy(false);
+      }
+    }
+  }
+
+  // Klik tombol terjemahan, "Coba lagi", dan toggle "Asli / Terjemahan"
+  pagesEl.addEventListener('click', (event) => {
+    if (!canTranslate) return;
+
+    const translateBtn = event.target.closest('.translate-page-btn');
+    if (translateBtn) {
+      const figure = translateBtn.closest('.page-figure');
+      if (figure) translatePage(Number(figure.dataset.index));
+      return;
+    }
+
+    const retryBtn = event.target.closest('.retry-translate-btn');
+    if (retryBtn) {
+      const figure = retryBtn.closest('.page-figure');
+      if (figure) translatePage(Number(figure.dataset.index));
+      return;
+    }
+
+    const viewBtn = event.target.closest('.view-btn');
+    if (viewBtn) {
+      const figure = viewBtn.closest('.page-figure');
+      if (figure) setPageView(Number(figure.dataset.index), viewBtn.dataset.view);
+    }
+  });
+
+  const onTranslationResize = () => fitAllOverlays();
+  window.addEventListener('resize', onTranslationResize, { passive: true });
+
+  addCleanup(() => {
+    translationDisposed = true;
+    ocrProgressSink = null;
+    translationBusy = false;
+    window.removeEventListener('resize', onTranslationResize);
+
+    const workerToTerminate = ocrWorker;
+    ocrWorker = null;
+    const promiseToTerminate = ocrWorkerPromise;
+    ocrWorkerPromise = null;
+
+    if (workerToTerminate) workerToTerminate.terminate().catch(() => {});
+    if (promiseToTerminate) {
+      promiseToTerminate
+        .then((worker) => {
+          if (worker && worker !== workerToTerminate) worker.terminate().catch(() => {});
+        })
+        .catch(() => {});
+    }
+  });
 
   function applyQualityUi() {
     const isFull = currentQuality === 'full';
