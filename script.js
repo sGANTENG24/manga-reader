@@ -10,10 +10,10 @@
 // Alamat dasar API MangaDex. Kalau browser kamu diblokir (CORS / anti-bot),
 // ganti nilai ini dengan URL Cloudflare Worker milikmu, contoh:
 // const API_BASE = 'https://manga-proxy.namakamu.workers.dev';
-const API_BASE = 'https://api.mangadex.org';
+const API_BASE = 'https://manga-proxy.anandasunilanandasunil.workers.dev/api';
 
 // Server gambar sampul MangaDex (bisa juga diarahkan ke proxy jika perlu).
-const COVER_BASE = 'https://uploads.mangadex.org';
+const COVER_BASE = 'https://manga-proxy.anandasunilanandasunil.workers.dev/cover';
 
 // Endpoint laporan MangaDex@Home. Menurut dokumentasi resmi alamatnya
 // api.mangadex.network/report (bukan api.mangadex.org/at-home/report).
