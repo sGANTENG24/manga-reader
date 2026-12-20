@@ -37,7 +37,18 @@ const TESSERACT_LANG_PATH = `https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng
 
 // Batas OCR & terjemahan
 const OCR_MAX_WIDTH = 1600;
+const OCR_UPSCALE_BELOW = 1000;
+const OCR_UPSCALE_MAX = 2;
 const OCR_MIN_CONFIDENCE = 60;
+// Pada mode SPARSE_TEXT, Tesseract sering memecah satu bubble menjadi beberapa
+// blok per baris. Baris dengan confidence 30-59 tetap dipakai selama nanti
+// bergabung dengan bubble yang confidence akhirnya >= 60.
+const OCR_MIN_LINE_CONFIDENCE = 30;
+// Padding kotak overlay (persen lebar/tinggi halaman) agar latar terjemahan
+// menutup teks asli dan memberi ruang lebih untuk teks Indonesia yang panjang.
+const OCR_BOX_PAD_X = 0.02;
+const OCR_BOX_PAD_Y = 0.012;
+const OCR_MIN_OVERLAY_FONT = 12;
 const TRANSLATE_MAX_CHARS = 500;
 const TRANSLATE_MAX_TEXTS = 40;
 
@@ -326,7 +337,7 @@ function getTranslationCache(chapterId, pageIndex) {
   const store = readStore(STORAGE_KEYS.translations, {});
   if (!store || typeof store !== 'object' || Array.isArray(store)) return null;
   const entry = store[`${chapterId}:${pageIndex}`];
-  if (!entry || entry.v !== 1 || !Array.isArray(entry.blocks)) return null;
+  if (!entry || entry.v !== 2 || !Array.isArray(entry.blocks)) return null;
   const blocks = [];
   for (const block of entry.blocks) {
     if (!block || typeof block !== 'object') return null;
@@ -356,7 +367,7 @@ function saveTranslationCache(chapterId, pageIndex, blocks) {
     translated: String(block.translated || '')
   }));
   store[`${chapterId}:${pageIndex}`] = {
-    v: 1,
+    v: 2,
     blocks: cleanBlocks,
     updatedAt: Date.now()
   };
@@ -465,12 +476,22 @@ function normalizeOcrText(text) {
   let result = String(text || '').replace(/\s+/g, ' ').trim();
   if (!result) return '';
 
-  const hasUpper = /\p{Lu}/u.test(result);
-  const hasLower = /\p{Ll}/u.test(result);
-  if (hasUpper && !hasLower) {
+  // Tesseract kadang membaca huruf I kapital sebagai tanda pipa "|".
+  result = result.replace(/(^|\s)\|(?=\s|$)/g, '$1I');
+  // "AS 1 RECALL" -> "AS I RECALL" (angka 1 sering tertukar dengan huruf I)
+  result = result.replace(/\b(as)\s+1\b/gi, '$1 I');
+
+  const upperCount = (result.match(/\p{Lu}/gu) || []).length;
+  const lowerCount = (result.match(/\p{Ll}/gu) || []).length;
+  // Teks ALL-CAPS (atau hampir seluruhnya kapital, mis. satu kata bocor huruf kecil)
+  if (upperCount > 0 && lowerCount <= upperCount * 0.2) {
     result = result.toLowerCase();
     result = result.replace(/(^|[.!?]\s+)(\p{L})/gu, (match, prefix, letter) => prefix + letter.toUpperCase());
   }
+
+  // Rapikan kata ganti "i" yang berdiri sendiri
+  result = result.replace(/\bi\b/g, 'I');
+  result = result.replace(/\bi('m|'ve|'ll|'d)\b/gi, (match, suffix) => `I${suffix.toLowerCase()}`);
 
   result = result.replace(/\s+([,.!?;:])/g, '$1');
   return result.trim();
@@ -494,11 +515,12 @@ function roundCoord(value) {
   return Math.round(value * 100) / 100;
 }
 
-// Ambil baris-baris OCR, gabungkan baris yang berdekatan menjadi satu bubble,
-// saring blok dengan confidence < 60 atau yang kebanyakan simbol.
-// Hasil koordinat dalam persen terhadap ukuran gambar/canvas.
-function extractOcrBlocks(data, canvasWidth, canvasHeight) {
-  if (!data || !canvasWidth || !canvasHeight) return [];
+// Kumpulkan baris-baris OCR mentah yang layak dipertimbangkan.
+// Pada mode SPARSE_TEXT, satu "block" Tesseract umumnya hanya satu baris;
+// karena itu saringan confidence < 60 dilakukan lagi pada blok bubble akhir
+// setelah baris-baris berdekatan digabung.
+function collectOcrLines(data) {
+  if (!data) return [];
 
   const lines = [];
   const rawBlocks = Array.isArray(data.blocks) ? data.blocks : [];
@@ -507,7 +529,7 @@ function extractOcrBlocks(data, canvasWidth, canvasHeight) {
     const blockConfidence = typeof block.confidence === 'number' && Number.isFinite(block.confidence)
       ? block.confidence
       : null;
-    if (blockConfidence !== null && blockConfidence < OCR_MIN_CONFIDENCE) return;
+    if (blockConfidence !== null && blockConfidence < OCR_MIN_LINE_CONFIDENCE) return;
 
     const paragraphs = Array.isArray(block.paragraphs) && block.paragraphs.length
       ? block.paragraphs
@@ -517,7 +539,7 @@ function extractOcrBlocks(data, canvasWidth, canvasHeight) {
       const paraConfidence = paragraph && typeof paragraph.confidence === 'number' && Number.isFinite(paragraph.confidence)
         ? paragraph.confidence
         : blockConfidence;
-      if (paraConfidence !== null && paraConfidence < OCR_MIN_CONFIDENCE) return;
+      if (paraConfidence !== null && paraConfidence < OCR_MIN_LINE_CONFIDENCE) return;
 
       const paraLines = Array.isArray(paragraph && paragraph.lines) ? paragraph.lines : [];
       paraLines.forEach((line) => {
@@ -529,7 +551,13 @@ function extractOcrBlocks(data, canvasWidth, canvasHeight) {
         const lineConfidence = typeof line.confidence === 'number' && Number.isFinite(line.confidence)
           ? line.confidence
           : (paraConfidence !== null ? paraConfidence : 0);
-        if (lineConfidence < OCR_MIN_CONFIDENCE) return;
+        if (lineConfidence < OCR_MIN_LINE_CONFIDENCE) return;
+        // Saring noise per baris lebih dulu supaya tidak mengganggu penggabungan bubble
+        if (isMostlySymbols(text)) return;
+        // Efek suara Jepang yang terbaca sebagai awalan "\" biasanya noise OCR
+        if (text.startsWith('\\')) return;
+        const alnumCount = (text.match(/[\p{L}\p{N}]/gu) || []).length;
+        if (alnumCount < 2) return;
         lines.push({
           text,
           confidence: lineConfidence,
@@ -538,8 +566,111 @@ function extractOcrBlocks(data, canvasWidth, canvasHeight) {
       });
     });
   });
+  return lines;
+}
 
-  if (!lines.length) return [];
+// Cek apakah baris confidence rendah berada dalam satu kolom/bubble dengan
+// baris lain yang lebih yakin; hanya baris seperti ini yang layak di-OCR ulang.
+function hasConfidentNeighbor(line, lines) {
+  const lb = line.bbox;
+  const lh = Math.max(1, lb.y1 - lb.y0);
+  for (const other of lines) {
+    if (other === line || other.confidence < OCR_MIN_CONFIDENCE) continue;
+    const ob = other.bbox;
+    const oh = Math.max(1, ob.y1 - ob.y0);
+    const vGap = lb.y0 >= ob.y1 ? lb.y0 - ob.y1 : (ob.y0 >= lb.y1 ? ob.y0 - lb.y1 : 0);
+    if (vGap > Math.max(lh, oh) * 1.6) continue;
+    const overlap = Math.min(lb.x1, ob.x1) - Math.max(lb.x0, ob.x0);
+    const minWidth = Math.max(1, Math.min(lb.x1 - lb.x0, ob.x1 - ob.x0));
+    const hGap = Math.max(lb.x0, ob.x0) - Math.min(lb.x1, ob.x1);
+    if (overlap > minWidth * 0.15 || hGap <= Math.min(lh, oh) * 0.8) return true;
+  }
+  return false;
+}
+
+// OCR ulang baris yang confidence-nya agak rendah (mis. "WHAT" yang kehilangan
+// apostrof-S) dengan crop yang diperbesar. Hanya mengganti jika hasil baru jelas
+// lebih yakin dan masih berupa lanjutan teks yang sama.
+async function refineOcrLinesWithCrops(worker, canvas, lines, isCancelled) {
+  if (!worker || !canvas || !lines || !lines.length) return;
+  const candidates = lines.filter((line) => line.confidence < OCR_MIN_CONFIDENCE && hasConfidentNeighbor(line, lines));
+  if (!candidates.length) return;
+
+  const Tesseract = window.Tesseract;
+  const psm = Tesseract && Tesseract.PSM && Tesseract.PSM.SINGLE_LINE ? Tesseract.PSM.SINGLE_LINE : '7';
+  const sparse = Tesseract && Tesseract.PSM && Tesseract.PSM.SPARSE_TEXT ? Tesseract.PSM.SPARSE_TEXT : '11';
+
+  try {
+    await worker.setParameters({
+      tessedit_pageseg_mode: psm,
+      preserve_interword_spaces: '1'
+    });
+  } catch (_) {
+    return;
+  }
+
+  try {
+    for (const line of candidates) {
+      if (isCancelled && isCancelled()) break;
+      const b = line.bbox;
+      const lh = Math.max(1, b.y1 - b.y0);
+      const padX = Math.max(12, lh * 0.6);
+      const padY = Math.max(8, lh * 0.35);
+      const sx = Math.max(0, Math.floor(b.x0 - padX));
+      const sy = Math.max(0, Math.floor(b.y0 - padY));
+      const sw = Math.min(canvas.width - sx, Math.ceil((b.x1 - b.x0) + padX * 2));
+      const sh = Math.min(canvas.height - sy, Math.ceil((b.y1 - b.y0) + padY * 2));
+      if (sw < 8 || sh < 8) continue;
+
+      const crop = document.createElement('canvas');
+      const up = Math.min(2, Math.max(1, OCR_MAX_WIDTH / Math.max(1, sw)));
+      crop.width = Math.max(1, Math.round(sw * up));
+      crop.height = Math.max(1, Math.round(sh * up));
+      const cctx = crop.getContext('2d');
+      if (!cctx) continue;
+      cctx.imageSmoothingEnabled = true;
+      cctx.imageSmoothingQuality = 'high';
+      cctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, crop.width, crop.height);
+
+      let res = null;
+      try {
+        res = await worker.recognize(crop, {}, { blocks: false, text: true });
+      } catch (_) {
+        continue;
+      }
+      const refinedText = String((res && res.data && res.data.text) || '').replace(/\s+/g, ' ').trim();
+      const refinedConf = res && res.data && typeof res.data.confidence === 'number' && Number.isFinite(res.data.confidence)
+        ? res.data.confidence
+        : 0;
+      if (!refinedText || refinedConf < OCR_MIN_CONFIDENCE || isMostlySymbols(refinedText)) continue;
+      if ((refinedText.match(/[\p{L}\p{N}]/gu) || []).length < 2) continue;
+
+      const oldText = line.text.trim();
+      const oldUpper = oldText.toUpperCase();
+      const newUpper = refinedText.toUpperCase();
+      const isContinuation = newUpper.startsWith(oldUpper) || oldUpper.startsWith(newUpper);
+      if (refinedText.length >= oldText.length && isContinuation && refinedConf > line.confidence + 10) {
+        line.text = refinedText;
+        line.confidence = refinedConf;
+      }
+    }
+  } finally {
+    try {
+      await worker.setParameters({
+        tessedit_pageseg_mode: sparse,
+        preserve_interword_spaces: '1'
+      });
+    } catch (_) {
+      // Abaikan; parameter akan diatur lagi saat worker dibuat
+    }
+  }
+}
+
+// Gabungkan baris-baris OCR yang berdekatan menjadi blok bubble, saring blok
+// akhir dengan confidence < 60 atau yang kebanyakan simbol.
+// Hasil koordinat dalam persen terhadap ukuran gambar/canvas.
+function buildOcrBlocks(lines, canvasWidth, canvasHeight) {
+  if (!Array.isArray(lines) || !lines.length || !canvasWidth || !canvasHeight) return [];
 
   // Urutkan dari atas ke bawah, lalu kiri ke kanan
   const sorted = lines.slice().sort((a, b) => a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0);
@@ -556,13 +687,14 @@ function extractOcrBlocks(data, canvasWidth, canvasHeight) {
       const gh = Math.max(1, gb.y1 - gb.y0);
       const avgLineHeight = group.heightSum / group.lines.length;
       const vGap = lb.y0 - gb.y1;
-      const maxVGap = Math.max(lh, avgLineHeight) * 0.9;
+      // Pakai tinggi baris terkecil agar judul/teks besar tidak ikut menempel ke bubble lain
+      const maxVGap = Math.min(lh, avgLineHeight) * 0.9;
       if (vGap < -Math.min(lh, gh) * 0.5 || vGap > maxVGap) continue;
 
       const overlap = Math.min(gb.x1, lb.x1) - Math.max(gb.x0, lb.x0);
       const minWidth = Math.max(1, Math.min(gb.x1 - gb.x0, lb.x1 - lb.x0));
       const hGap = Math.max(gb.x0, lb.x0) - Math.min(gb.x1, lb.x1);
-      const sameColumn = overlap > minWidth * 0.2 || hGap <= Math.max(lh, avgLineHeight) * 0.7;
+      const sameColumn = overlap > minWidth * 0.2 || hGap <= Math.min(lh, avgLineHeight) * 0.7;
       if (!sameColumn) continue;
 
       if (vGap < bestGap) {
@@ -589,11 +721,32 @@ function extractOcrBlocks(data, canvasWidth, canvasHeight) {
     }
   }
 
+  // Gabungkan baris bubble menjadi satu teks; kata yang terpotong tanda hubung
+  // di akhir baris (mis. "CLEAN-" + "ING") disambung kembali tanpa spasi.
+  function joinOcrLines(groupLines) {
+    let text = '';
+    for (const line of groupLines) {
+      const part = line.text;
+      if (!text) {
+        text = part;
+      } else if (/[-\u2010\u2011]$/.test(text) && /^\p{L}/u.test(part)) {
+        text = text.replace(/[-\u2010\u2011]$/, '') + part;
+      } else {
+        text = `${text} ${part}`;
+      }
+    }
+    return text.replace(/\s+/g, ' ').trim();
+  }
+
   const blocks = [];
+  const padX = canvasWidth * OCR_BOX_PAD_X;
+  const padY = canvasHeight * OCR_BOX_PAD_Y;
   for (const group of groups) {
     group.lines.sort((a, b) => a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0);
-    const text = group.lines.map((line) => line.text).join(' ').replace(/\s+/g, ' ').trim();
+    const text = joinOcrLines(group.lines);
     if (!text || isMostlySymbols(text)) continue;
+    const alnumCount = (text.match(/[\p{L}\p{N}]/gu) || []).length;
+    if (alnumCount < 3 && !/[?!]/.test(text)) continue;
 
     let weightSum = 0;
     let confidenceSum = 0;
@@ -606,10 +759,14 @@ function extractOcrBlocks(data, canvasWidth, canvasHeight) {
     if (confidence < OCR_MIN_CONFIDENCE) continue;
 
     const b = group.bbox;
-    const x = clampNumber((b.x0 / canvasWidth) * 100, 0, 100);
-    const y = clampNumber((b.y0 / canvasHeight) * 100, 0, 100);
-    const x2 = clampNumber((b.x1 / canvasWidth) * 100, 0, 100);
-    const y2 = clampNumber((b.y1 / canvasHeight) * 100, 0, 100);
+    const x0 = Math.max(0, b.x0 - padX);
+    const y0 = Math.max(0, b.y0 - padY);
+    const x1 = Math.min(canvasWidth, b.x1 + padX);
+    const y1 = Math.min(canvasHeight, b.y1 + padY);
+    const x = clampNumber((x0 / canvasWidth) * 100, 0, 100);
+    const y = clampNumber((y0 / canvasHeight) * 100, 0, 100);
+    const x2 = clampNumber((x1 / canvasWidth) * 100, 0, 100);
+    const y2 = clampNumber((y1 / canvasHeight) * 100, 0, 100);
     const w = Math.min(100 - x, x2 - x);
     const h = Math.min(100 - y, y2 - y);
     if (w < 0.8 || h < 0.5) continue;
@@ -626,6 +783,11 @@ function extractOcrBlocks(data, canvasWidth, canvasHeight) {
   // Urutan baca: atas ke bawah, lalu kiri ke kanan
   blocks.sort((a, b) => a.y - b.y || a.x - b.x);
   return blocks;
+}
+
+// Versi sinkron untuk kompatibilitas / pengujian: data OCR -> blok bubble
+function extractOcrBlocks(data, canvasWidth, canvasHeight) {
+  return buildOcrBlocks(collectOcrLines(data), canvasWidth, canvasHeight);
 }
 
 // Worker /translate membatasi maksimal 40 teks per request. Jika blok satu
@@ -675,25 +837,79 @@ function mergeBlocksToLimit(blocks, limit) {
   return list;
 }
 
-// Sesuaikan ukuran font teks terjemahan agar muat di dalam kotak overlay
+// Sesuaikan ukuran font teks terjemahan agar muat di dalam kotak overlay.
+// Jika font jadi terlalu kecil (< OCR_MIN_OVERLAY_FONT), kotak diperbesar
+// perlahan di sekitar titik tengahnya (tetap di dalam halaman) agar teks
+// Indonesia yang lebih panjang tetap nyaman dibaca dan tidak terpotong.
 function fitOverlayText(el) {
   if (!el || !el.clientWidth || !el.clientHeight) return;
-  const maxFont = Math.max(8, Math.min(48, Math.round(el.clientHeight * 0.75)));
-  let low = 4;
-  let high = maxFont;
-  let best = low;
-
-  while (low <= high) {
-    const mid = Math.floor((low + high) / 2);
-    el.style.fontSize = `${mid}px`;
-    if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) {
-      best = mid;
-      low = mid + 1;
-    } else {
-      high = mid - 1;
-    }
+  const hasBase = el.dataset && el.dataset.baseLeft !== undefined;
+  if (hasBase) {
+    el.style.left = `${el.dataset.baseLeft}%`;
+    el.style.top = `${el.dataset.baseTop}%`;
+    el.style.width = `${el.dataset.baseWidth}%`;
+    el.style.height = `${el.dataset.baseHeight}%`;
   }
-  el.style.fontSize = `${best}px`;
+
+  const findBestFont = () => {
+    const maxFont = Math.max(8, Math.min(48, Math.round(el.clientHeight * 0.75)));
+    let low = 4;
+    let high = maxFont;
+    let best = 0;
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      el.style.fontSize = `${mid}px`;
+      if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) {
+        best = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return best;
+  };
+
+  let best = findBestFont();
+  if (best >= OCR_MIN_OVERLAY_FONT || !hasBase) {
+    el.style.fontSize = `${Math.max(4, best)}px`;
+    return;
+  }
+
+  const baseLeft = parseFloat(el.dataset.baseLeft);
+  const baseTop = parseFloat(el.dataset.baseTop);
+  const baseWidth = parseFloat(el.dataset.baseWidth);
+  const baseHeight = parseFloat(el.dataset.baseHeight);
+  if (![baseLeft, baseTop, baseWidth, baseHeight].every((n) => Number.isFinite(n))) {
+    el.style.fontSize = `${Math.max(4, best)}px`;
+    return;
+  }
+
+  const centerX = baseLeft + baseWidth / 2;
+  const centerY = baseTop + baseHeight / 2;
+  const baseBottom = baseTop + baseHeight;
+  const maxWidth = Math.min(100, baseWidth * 1.4);
+  const maxHeight = Math.min(100, baseHeight * 2.2);
+  let chosenFont = best;
+
+  for (let step = 1; step <= 10; step++) {
+    const t = step / 10;
+    const width = baseWidth + (maxWidth - baseWidth) * t;
+    const height = baseHeight + (maxHeight - baseHeight) * t;
+    const left = clampNumber(centerX - width / 2, 0, Math.max(0, 100 - width));
+    let top = clampNumber(centerY - height / 2, 0, Math.max(0, 100 - height));
+    // Blok dekat tepi atas/bawah halaman diperluas ke arah dalam saja supaya
+    // tidak menabrak toolbar/toggle di atas gambar atau terpotong tepi bawah.
+    if (baseTop < 12) top = Math.min(baseTop, Math.max(0, 100 - height));
+    if (baseBottom > 88) top = Math.max(0, baseBottom - height);
+    el.style.left = `${roundCoord(left)}%`;
+    el.style.top = `${roundCoord(top)}%`;
+    el.style.width = `${roundCoord(width)}%`;
+    el.style.height = `${roundCoord(height)}%`;
+
+    chosenFont = findBestFont();
+    if (chosenFont >= OCR_MIN_OVERLAY_FONT) break;
+  }
+  el.style.fontSize = `${Math.max(4, chosenFont)}px`;
 }
 
 // =====================================================================
@@ -1696,12 +1912,22 @@ async function renderReader(chapterId, token) {
       return;
     }
 
+    // Setelah berhasil diterjemahkan, tombol proses awal tidak diperlukan lagi;
+    // menyisakan toggle yang lebih ringkas mengurangi tumpang tindih dengan
+    // bubble di pojok kanan atas halaman.
+    const translateBtn = figure.querySelector('.translate-page-btn');
+    if (translateBtn) translateBtn.hidden = true;
+
     const overlay = document.createElement('div');
     overlay.className = 'page-overlay';
     overlay.setAttribute('lang', 'id');
     blocks.forEach((block) => {
       const item = document.createElement('div');
       item.className = 'translation-block';
+      item.dataset.baseLeft = String(block.x);
+      item.dataset.baseTop = String(block.y);
+      item.dataset.baseWidth = String(block.w);
+      item.dataset.baseHeight = String(block.h);
       item.style.left = `${block.x}%`;
       item.style.top = `${block.y}%`;
       item.style.width = `${block.w}%`;
@@ -1751,7 +1977,9 @@ async function renderReader(chapterId, token) {
 
         try {
           await worker.setParameters({
-            tessedit_pageseg_mode: Tesseract.PSM.AUTO,
+            // SPARSE_TEXT jauh lebih cocok untuk manga: teks tersebar di banyak
+            // bubble, bukan satu kolom teks seperti dokumen biasa.
+            tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT,
             preserve_interword_spaces: '1'
           });
         } catch (_) {
@@ -1804,13 +2032,22 @@ async function renderReader(chapterId, token) {
       const ocrImage = await loadImageForOcr(imgUrl);
       if (translationDisposed) throw new Error('Dibatalkan');
 
-      // 2) Gambar ke canvas, perkecil sampai lebar maksimal ~1600px
+      // 2) Gambar ke canvas: perkecil sampai lebar maksimal ~1600px; halaman
+      // kecil (umumnya manga beresolusi 700-900px) diperbesar maksimal 2x agar
+      // teks bubble kecil lebih mudah dibaca OCR, tetap tidak melebihi 1600px.
       const canvas = document.createElement('canvas');
-      const scale = Math.min(1, OCR_MAX_WIDTH / Math.max(1, ocrImage.naturalWidth));
-      canvas.width = Math.max(1, Math.round(ocrImage.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(ocrImage.naturalHeight * scale));
+      const naturalWidth = Math.max(1, ocrImage.naturalWidth);
+      const naturalHeight = Math.max(1, ocrImage.naturalHeight);
+      let scale = Math.min(1, OCR_MAX_WIDTH / naturalWidth);
+      if (scale === 1 && naturalWidth < OCR_UPSCALE_BELOW) {
+        scale = Math.min(OCR_UPSCALE_MAX, OCR_MAX_WIDTH / naturalWidth);
+      }
+      canvas.width = Math.max(1, Math.round(naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(naturalHeight * scale));
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas tidak didukung browser ini.');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(ocrImage, 0, 0, canvas.width, canvas.height);
       if (translationDisposed) throw new Error('Dibatalkan');
 
@@ -1822,12 +2059,37 @@ async function renderReader(chapterId, token) {
       const worker = await getOcrWorker();
       if (translationDisposed) throw new Error('Dibatalkan');
       setTranslateStatus(index, 'Membaca teks pada halaman...');
-      const result = await worker.recognize(canvas, {}, { blocks: true, text: true });
+      const Tesseract = window.Tesseract;
+      const sparseMode = Tesseract && Tesseract.PSM && Tesseract.PSM.SPARSE_TEXT ? Tesseract.PSM.SPARSE_TEXT : '11';
+      const autoMode = Tesseract && Tesseract.PSM && Tesseract.PSM.AUTO ? Tesseract.PSM.AUTO : '3';
+      // Pastikan mode SPARSE_TEXT dipakai untuk halaman ini (worker dipakai ulang
+      // antarhalaman). Mode ini paling cocok untuk bubble manga yang tersebar.
+      try {
+        await worker.setParameters({ tessedit_pageseg_mode: sparseMode, preserve_interword_spaces: '1' });
+      } catch (_) {
+        // Parameter tambahan bersifat opsional
+      }
+      let result = await worker.recognize(canvas, {}, { blocks: true, text: true });
+      let ocrLines = collectOcrLines(result && result.data);
+      // Sebagian halaman (mis. teks sangat sedikit/bersih) tidak terbaca oleh
+      // SPARSE_TEXT; coba mode AUTO sebagai cadangan sebelum menyerah.
+      if (!ocrLines.length && !translationDisposed) {
+        try {
+          await worker.setParameters({ tessedit_pageseg_mode: autoMode, preserve_interword_spaces: '1' });
+          result = await worker.recognize(canvas, {}, { blocks: true, text: true });
+          ocrLines = collectOcrLines(result && result.data);
+        } catch (_) {
+          // Biarkan daftar baris kosong; halaman akan dianggap tanpa teks
+        }
+      }
       ocrProgressSink = null;
       if (translationDisposed) throw new Error('Dibatalkan');
 
-      // 4) Ambil blok teks + koordinat, saring & gabungkan baris berdekatan
-      const rawBlocks = extractOcrBlocks(result && result.data, canvas.width, canvas.height);
+      // 4) Perbaiki baris low-confidence di dalam bubble, lalu gabungkan
+      // menjadi blok teks + koordinat
+      await refineOcrLinesWithCrops(worker, canvas, ocrLines, () => translationDisposed);
+      if (translationDisposed) throw new Error('Dibatalkan');
+      const rawBlocks = buildOcrBlocks(ocrLines, canvas.width, canvas.height);
       let usable = [];
       for (const block of rawBlocks) {
         const normalized = normalizeOcrText(block.text);
