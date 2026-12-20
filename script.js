@@ -694,9 +694,11 @@ function chaptersHtml(manga, state) {
   }).join('');
 
   const pagination = totalPages > 1 ? `<div class="pagination">
+    <button type="button" class="btn btn-small" data-page-target="1" aria-label="Ke halaman pertama" ${page <= 1 ? 'disabled' : ''}>« Awal</button>
     <button type="button" class="btn btn-small" data-page-dir="-1" ${page <= 1 ? 'disabled' : ''}>← Sebelumnya</button>
     <span class="pagination-info">Halaman ${page} dari ${totalPages}</span>
     <button type="button" class="btn btn-small" data-page-dir="1" ${page >= totalPages ? 'disabled' : ''}>Berikutnya →</button>
+    <button type="button" class="btn btn-small" data-page-target="${totalPages}" aria-label="Ke halaman terakhir" ${page >= totalPages ? 'disabled' : ''}>Akhir »</button>
   </div>` : '';
 
   return `<p class="muted small chapter-total">${total} chapter • Bahasa Indonesia</p>
@@ -805,11 +807,23 @@ async function renderDetail(mangaId, token) {
       saveChapterMangaId(chapterLink.dataset.chapterId, chapterLink.dataset.mangaId || manga.id);
       return;
     }
-    const pageBtn = event.target.closest('[data-page-dir]');
-    if (!pageBtn || pageBtn.disabled) return;
-    const direction = Number(pageBtn.dataset.pageDir);
     const currentPage = Math.floor(state.offset / state.limit) + 1;
-    const nextPage = Math.min(totalPages, Math.max(1, currentPage + direction));
+    let nextPage = null;
+
+    const targetBtn = event.target.closest('[data-page-target]');
+    if (targetBtn) {
+      if (targetBtn.disabled) return;
+      nextPage = Number(targetBtn.dataset.pageTarget);
+    } else {
+      const pageBtn = event.target.closest('[data-page-dir]');
+      if (!pageBtn || pageBtn.disabled) return;
+      const direction = Number(pageBtn.dataset.pageDir);
+      nextPage = currentPage + direction;
+    }
+
+    if (!Number.isFinite(nextPage)) return;
+    nextPage = Math.min(totalPages, Math.max(1, nextPage));
+    if (nextPage === currentPage) return;
     state.offset = (nextPage - 1) * state.limit;
     renderChapters();
     const heading = $('#chapters-heading');

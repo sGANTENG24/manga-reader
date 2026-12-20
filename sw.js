@@ -7,7 +7,7 @@
 
 // Naikkan angka versi ini setiap kali file app shell diubah,
 // supaya cache lama dihapus dan file baru diambil.
-const CACHE_NAME = 'manga-reader-shell-v4';
+const CACHE_NAME = 'manga-reader-shell-v5';
 
 // Daftar file app shell (semua path relatif terhadap lokasi sw.js).
 const APP_SHELL = [
