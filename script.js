@@ -394,18 +394,69 @@ async function fetchMangaDetail(mangaId) {
   return normalizeMangaDetail(raw, mangaId);
 }
 
+// Ambil URL gambar halaman dari konten HTML postingan chapter (cadangan).
+function extractPostImages(html) {
+  if (!html) return [];
+  const doc = new DOMParser().parseFromString(String(html), 'text/html');
+  const urls = [];
+  const seen = new Set();
+  for (const img of doc.querySelectorAll('img')) {
+    let src = '';
+    for (const attr of ['src', 'data-src', 'data-lazy-src']) {
+      const value = (img.getAttribute(attr) || '').trim();
+      if (/^https?:\/\//i.test(value)) {
+        src = value;
+        break;
+      }
+    }
+    if (!src || seen.has(src)) continue;
+    seen.add(src);
+    urls.push(src);
+  }
+  return urls;
+}
+
+// Sebagian chapter lama di BacaKomik masih memakai URL gambar cdn.statically.io
+// yang endpoint /img/-nya sudah dinonaktifkan (403). Ambil daftar gambar
+// alternatif dari REST WordPress postingan chapter tersebut.
+async function fetchChapterFallbackImages(chapterId) {
+  try {
+    const post = await apiGet(`/wp/v2/posts/${encodeURIComponent(chapterId)}`);
+    if (!post || typeof post !== 'object') return [];
+    const content = post.content && (post.content.rendered || post.content);
+    return extractPostImages(typeof content === 'string' ? content : '');
+  } catch (_) {
+    return [];
+  }
+}
+
+function chapterImagesNeedFallback(images) {
+  if (!Array.isArray(images) || !images.length) return true;
+  return images.some((url) => {
+    try {
+      const host = new URL(String(url)).hostname;
+      return host === 'cdn.statically.io' || host === 'gaimgame.pics';
+    } catch (_) {
+      return false;
+    }
+  });
+}
+
 // Server gambar chapter BacaKomik menolak permintaan lintas situs
 // (header Sec-Fetch-Site: cross-site), jadi URL gambar diteruskan lewat
 // WordPress.com Photon (i0.wp.com) yang juga dipakai BacaKomik untuk sampul.
-// Gambar yang sudah berada di CDN WordPress.com dibiarkan apa adanya.
+// Beberapa CDN (komikcdn.me / cdn.statically.io) sudah bisa diakses langsung
+// dan justru gagal jika dilewatkan Photon.
 function chapterImageUrl(rawUrl) {
   const url = String(rawUrl || '').trim();
   if (!url) return '';
   try {
     const parsed = new URL(url);
     if (!/^https?:$/.test(parsed.protocol)) return url;
-    if (parsed.hostname === 'i0.wp.com' || parsed.hostname === 'i2.wp.com') return url;
-    if (parsed.hostname === 'bacakomik.cx' || parsed.hostname.endsWith('.wp.com')) return url;
+    const host = parsed.hostname;
+    if (host === 'i0.wp.com' || host === 'i2.wp.com') return url;
+    if (host === 'bacakomik.cx' || host.endsWith('.wp.com')) return url;
+    if (host === 'komikcdn.me' || host === 'cdn.statically.io') return url;
     return `https://i0.wp.com/${parsed.host}${parsed.pathname}${parsed.search}`;
   } catch (_) {
     return url;
@@ -418,6 +469,10 @@ async function fetchChapter(chapterId, mangaId) {
   const data = await apiGet(`/apk/manga/${ownerId}/${encodeURIComponent(chapterId)}`);
   if (!data || typeof data !== 'object' || !Array.isArray(data.image)) {
     throw new Error('Chapter tidak ditemukan di BacaKomik.');
+  }
+  if (chapterImagesNeedFallback(data.image)) {
+    const fallbackImages = await fetchChapterFallbackImages(chapterId);
+    if (fallbackImages.length) data.image = fallbackImages;
   }
   return data;
 }
